@@ -112,15 +112,19 @@ class AppDatabase extends Dexie {
     });
 
     this.on('populate', async () => {
-      const now = new Date().toISOString();
-      await this.categories.bulkAdd(
-        DEFAULT_CATEGORIES.map(c => ({ ...c, createdAt: now }))
-      );
-      await this.settings.bulkAdd(DEFAULT_SETTINGS);
-      // Default wallet for new installations
-      await this.wallets.add({ name: 'Cash', icon: '💰', color: '#4dff91', createdAt: now });
+      await seedDefaults(this);
     });
   }
+}
+
+async function seedDefaults(database: AppDatabase): Promise<void> {
+  const now = new Date().toISOString();
+  await database.categories.bulkAdd(
+    DEFAULT_CATEGORIES.map(c => ({ ...c, createdAt: now }))
+  );
+  await database.settings.bulkAdd(DEFAULT_SETTINGS);
+  // Default wallet for new installations
+  await database.wallets.add({ name: 'Cash', icon: '💰', color: '#4dff91', createdAt: now });
 }
 
 export const db = new AppDatabase();
@@ -288,4 +292,22 @@ export async function importAllData(backup: AppBackup): Promise<{ count: number 
     }
   });
   return { count: backup.transactions.length };
+}
+
+/** Clears all user data and re-seeds the fresh-install defaults (categories, settings, Cash wallet). */
+export async function resetAllData(): Promise<void> {
+  await db.transaction(
+    'rw',
+    [db.transactions, db.categories, db.budgets, db.settings, db.wallets],
+    async () => {
+      await Promise.all([
+        db.transactions.clear(),
+        db.categories.clear(),
+        db.budgets.clear(),
+        db.settings.clear(),
+        db.wallets.clear(),
+      ]);
+      await seedDefaults(db);
+    }
+  );
 }

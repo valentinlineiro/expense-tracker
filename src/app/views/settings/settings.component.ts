@@ -5,7 +5,7 @@ import { StoreService } from '../../core/store.service';
 import { ToastService } from '../../core/toast.service';
 import { Category, RecurringInterval } from '../../core/db';
 import { generateSlug, exportToCsv, PALETTE, EMOJI_PRESETS } from '../../core/utils';
-import { exportAllData, importAllData, AppBackup } from '../../core/db';
+import { exportAllData, importAllData, resetAllData, AppBackup } from '../../core/db';
 import { LocalizationService } from '../../core/localization.service';
 import { Language } from '../../core/locale-config';
 import { BankImportComponent } from '../../components/bank-import/bank-import.component';
@@ -416,11 +416,8 @@ export class SettingsComponent implements OnInit {
   }
 
   async deleteAll(): Promise<void> {
-    const { db } = await import('../../core/db');
-    await db.transactions.clear();
-    await db.categories.clear();
-    await db.settings.clear();
-    // Re-init will re-seed on next open; just reload
+    await resetAllData();
+    await this.store.init();
     window.location.reload();
   }
 
