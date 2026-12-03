@@ -137,4 +137,106 @@ describe('StoreService recurring series', () => {
     const afterReopen = await getAllTransactions();
     expect(summarize(afterReopen)).toEqual(summarize(afterJanStart));
   });
+
+  it('stops a recurring series only when its newest entry is set to none or deleted', async () => {
+    vi.setSystemTime(new Date(2026, 2, 10, 12, 0, 0)); // 2026-03-10
+    const cashId = (await db.wallets.toArray())[0].id!;
+
+    const store1 = new StoreService();
+    await store1.init();
+
+    for (const note of ['Gym', 'Netflix', 'Control', 'Spotify', 'Agua']) {
+      await store1.addTransaction({
+        amount: 13,
+        type: 'expense',
+        categoryId: 'leisure',
+        note,
+        date: '2026-03-09',
+        recurring: 'daily',
+        walletId: cashId,
+      });
+    }
+
+    // Reload on 2026-03-10 -> creates 2026-03-10 entries
+    const store2 = new StoreService();
+    await store2.init();
+
+    const onMar10 = await getAllTransactions();
+    const findTx = (note: string, date: string) =>
+      onMar10.find(t => t.note === note && t.date === date)!;
+
+    await store2.updateTransaction(findTx('Spotify', '2026-03-10').id!, { amount: 24, recurring: 'daily' });
+    await store2.updateTransaction(findTx('Agua', '2026-03-10').id!, { amount: 25, recurring: 'daily' });
+
+    // Gym: 10 Mar (newest) set to "No"
+    await store2.updateTransaction(findTx('Gym', '2026-03-10').id!, { recurring: 'none' });
+    // Netflix: 10 Mar (newest) deleted
+    await store2.deleteTransaction(findTx('Netflix', '2026-03-10').id!);
+    // Spotify: 9 Mar (older) deleted
+    await store2.deleteTransaction(findTx('Spotify', '2026-03-09').id!);
+    // Agua: 9 Mar (older) set to "No"
+    await store2.updateTransaction(findTx('Agua', '2026-03-09').id!, { recurring: 'none' });
+
+    // Advance to 2026-03-11 and reload
+    vi.setSystemTime(new Date(2026, 2, 11, 12, 0, 0));
+    const store3 = new StoreService();
+    await store3.init();
+
+    const allAfter = await getAllTransactions();
+    const mar11 = allAfter.filter(t => t.date === '2026-03-11');
+    expect(mar11.map(t => `${t.note}|${t.amount}|${t.recurring}`).sort()).toEqual([
+      'Agua|25|daily',
+      'Control|13|daily',
+      'Spotify|24|daily',
+    ]);
+
+    const datesFor = (note: string) =>
+      allAfter.filter(t => t.note === note).map(t => t.date).sort();
+
+    expect(datesFor('Gym')).toEqual(['2026-03-09', '2026-03-10']);
+    expect(datesFor('Netflix')).toEqual(['2026-03-09']);
+    expect(datesFor('Spotify')).toEqual(['2026-03-10', '2026-03-11']);
+    expect(datesFor('Agua')).toEqual(['2026-03-09', '2026-03-10', '2026-03-11']);
+  });
+
+  it('resumes a stopped series on undo-delete or re-enabling recurring, and stays stopped when editing older entry', async () => {
+    vi.setSystemTime(new Date(2026, 2, 10, 12, 0, 0));
+    const cashId = (await db.wallets.toArray())[0].id!;
+
+    const store1 = new StoreService();
+    await store1.init();
+
+    await store1.addTransaction({
+      amount: 10, type: 'expense', categoryId: 'leisure', note: 'UndoMe',
+      date: '2026-03-09', recurring: 'daily', walletId: cashId,
+    });
+    await store1.addTransaction({
+      amount: 10, type: 'expense', categoryId: 'leisure', note: 'StayStopped',
+      date: '2026-03-09', recurring: 'daily', walletId: cashId,
+    });
+
+    const store2 = new StoreService();
+    await store2.init();
+
+    const txs = await getAllTransactions();
+    const undoNewest = txs.find(t => t.note === 'UndoMe' && t.date === '2026-03-10')!;
+    const stayNewest = txs.find(t => t.note === 'StayStopped' && t.date === '2026-03-10')!;
+    const stayOlder = txs.find(t => t.note === 'StayStopped' && t.date === '2026-03-09')!;
+
+    // Delete newest of UndoMe, then undo by re-adding with same seriesId
+    const { id: _id, createdAt: _ca, ...undoPayload } = undoNewest;
+    await store2.deleteTransaction(undoNewest.id!);
+    await store2.addTransaction(undoPayload);
+
+    // Delete newest of StayStopped, then edit older entry's amount (without changing recurring)
+    await store2.deleteTransaction(stayNewest.id!);
+    await store2.updateTransaction(stayOlder.id!, { amount: 99, recurring: 'daily' });
+
+    vi.setSystemTime(new Date(2026, 2, 11, 12, 0, 0));
+    const store3 = new StoreService();
+    await store3.init();
+
+    const mar11 = (await getAllTransactions()).filter(t => t.date === '2026-03-11');
+    expect(mar11.map(t => t.note)).toEqual(['UndoMe']);
+  });
 });
