@@ -158,6 +158,10 @@ export async function getRecurringTransactions(): Promise<Transaction[]> {
   return db.transactions.filter(t => t.recurring !== 'none').toArray();
 }
 
+export async function getTransactionsBySeriesId(seriesId: string): Promise<Transaction[]> {
+  return db.transactions.filter(t => t.seriesId === seriesId).toArray();
+}
+
 export async function addTransaction(data: Omit<Transaction, 'id' | 'createdAt'>): Promise<number> {
   return db.transactions.add({ ...data, createdAt: new Date().toISOString() });
 }

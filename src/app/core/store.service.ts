@@ -8,7 +8,7 @@ import {
   getAllBudgets, upsertBudget, deleteBudget,
   getAllWallets, addWallet, updateWallet, deleteWallet,
   getTransactionsByDate, getTransactionsByMonth, getTransactionsLast6Months, getAllTransactions,
-  getRecurringTransactions,
+  getRecurringTransactions, getTransactionsBySeriesId,
 } from './db';
 import { today, toDateStr } from './utils';
 
@@ -82,15 +82,13 @@ export class StoreService {
     const todayStr = today();
     await this.migrateLegacySeries(recurring, todayStr);
 
+    const stoppedSeries = this.getStoppedSeriesMap();
     const templates = new Map<string, Transaction>();
     for (const tx of recurring) {
       const sid = tx.seriesId!;
+      if (stoppedSeries[sid]) continue;
       const existing = templates.get(sid);
-      if (
-        !existing ||
-        tx.date > existing.date ||
-        (tx.date === existing.date && (tx.id ?? 0) > (existing.id ?? 0))
-      ) {
+      if (!existing || this.isNewerTx(tx, existing)) {
         templates.set(sid, tx);
       }
     }
@@ -245,9 +243,36 @@ export class StoreService {
     }, delay);
   }
 
+  private isNewerTx(a: Transaction, b: Transaction): boolean {
+    return a.date > b.date || (a.date === b.date && (a.id ?? 0) > (b.id ?? 0));
+  }
+
+  private isNewestInSeries(tx: Transaction, seriesTxs: Transaction[]): boolean {
+    return !seriesTxs.some(other => other.id !== tx.id && this.isNewerTx(other, tx));
+  }
+
+  private getStoppedSeriesMap(): Record<string, true> {
+    return (this.settings()['recurringStoppedSeries'] as Record<string, true> | undefined) ?? {};
+  }
+
+  private async setSeriesStopped(seriesId: string, stopped: boolean): Promise<void> {
+    const current = this.getStoppedSeriesMap();
+    if (stopped) {
+      if (current[seriesId]) return;
+      await this.updateSetting('recurringStoppedSeries', { ...current, [seriesId]: true });
+    } else if (current[seriesId]) {
+      const next = { ...current };
+      delete next[seriesId];
+      await this.updateSetting('recurringStoppedSeries', next);
+    }
+  }
+
   // ── Transactions ──────────────────────────────────────────────────────────
 
   async addTransaction(data: Omit<Transaction, 'id' | 'createdAt'>): Promise<void> {
+    if (data.recurring !== 'none' && data.seriesId) {
+      await this.setSeriesStopped(data.seriesId, false);
+    }
     const payload =
       data.recurring !== 'none' && !data.seriesId
         ? { ...data, seriesId: this.generateSeriesId() }
@@ -263,10 +288,25 @@ export class StoreService {
 
   async updateTransaction(id: number, data: Partial<Omit<Transaction, 'id'>>): Promise<void> {
     let payload = data;
-    if (data.recurring && data.recurring !== 'none' && !data.seriesId) {
+    if (data.recurring !== undefined) {
       const existing = await getTransactionById(id);
-      if (existing && !existing.seriesId) {
-        payload = { ...data, seriesId: this.generateSeriesId() };
+      if (existing) {
+        if (data.recurring !== 'none' && !data.seriesId && !existing.seriesId) {
+          payload = { ...data, seriesId: this.generateSeriesId() };
+        }
+        if (existing.seriesId) {
+          if (data.recurring === 'none' && existing.recurring !== 'none') {
+            const seriesTxs = await getTransactionsBySeriesId(existing.seriesId);
+            if (this.isNewestInSeries(existing, seriesTxs)) {
+              await this.setSeriesStopped(existing.seriesId, true);
+            }
+          } else if (data.recurring !== 'none' && existing.recurring === 'none') {
+            const seriesTxs = await getTransactionsBySeriesId(existing.seriesId);
+            if (this.isNewestInSeries(existing, seriesTxs)) {
+              await this.setSeriesStopped(existing.seriesId, false);
+            }
+          }
+        }
       }
     }
     await updateTransaction(id, payload);
@@ -278,6 +318,13 @@ export class StoreService {
   }
 
   async deleteTransaction(id: number): Promise<void> {
+    const existing = await getTransactionById(id);
+    if (existing?.seriesId) {
+      const seriesTxs = await getTransactionsBySeriesId(existing.seriesId);
+      if (this.isNewestInSeries(existing, seriesTxs)) {
+        await this.setSeriesStopped(existing.seriesId, true);
+      }
+    }
     await deleteTransaction(id);
     this.transactions.update(ts => ts.filter(t => t.id !== id));
     await this.refreshNetBalance();
