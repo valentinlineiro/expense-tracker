@@ -3,7 +3,7 @@ import { DecimalPipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { StoreService } from '../../core/store.service';
 import { ToastService } from '../../core/toast.service';
-import { addTransaction } from '../../core/db';
+import { importBankTransactions } from '../../core/db';
 import { LocalizationService } from '../../core/localization.service';
 
 interface BankPreset {
@@ -289,7 +289,7 @@ interface ParsedRow {
             <p style="font-size:12px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.08em;margin:0 0 6px;">{{ t().walletLabel }}</p>
             <select [(ngModel)]="defaultWalletId" style="width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:10px;color:var(--text);font-family:'DM Sans',sans-serif;font-size:13px;">
               @for (w of store.wallets(); track w.id) {
-                <option [value]="w.id">{{ w.icon }} {{ w.name }}</option>
+                <option [ngValue]="w.id">{{ w.icon }} {{ w.name }}</option>
               }
             </select>
           </div>
@@ -704,20 +704,17 @@ export class BankImportComponent {
     this.importing.set(true);
     try {
       const validRows = this.allParsed().filter(r => r.valid);
-      let count = 0;
-      for (const row of validRows) {
-        const categoryId = row.type === 'expense' ? this.defaultExpenseCatId : this.defaultIncomeCatId;
-        await addTransaction({
+      const walletId = this.defaultWalletId != null ? Number(this.defaultWalletId) : undefined;
+      const count = await importBankTransactions(
+        validRows.map(row => ({
           amount: row.amount,
           type: row.type,
-          categoryId,
+          categoryId: row.type === 'expense' ? this.defaultExpenseCatId : this.defaultIncomeCatId,
           note: row.desc,
           date: row.date,
-          recurring: 'none',
-          walletId: this.defaultWalletId,
-        });
-        count++;
-      }
+        })),
+        walletId
+      );
       await this.store.init();
       const msg = this.isEs()
         ? `${count} transacciones importadas del banco`

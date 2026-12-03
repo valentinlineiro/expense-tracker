@@ -19,6 +19,16 @@ import { SplitComponent } from '../../components/split/split.component';
     <div style="padding:20px 16px 100px;">
       <h1 style="font-size:26px;margin-bottom:28px;">{{ localization.strings().settings.title }}</h1>
 
+      <!-- Bank Import overlay -->
+      @if (showBankImport()) {
+        <app-bank-import (close)="showBankImport.set(false)" />
+      }
+
+      <!-- Split overlay -->
+      @if (showSplit()) {
+        <app-split (close)="showSplit.set(false)" />
+      }
+
       <!-- Currency -->
       <section style="background:var(--surface);border-radius:16px;padding:20px;margin-bottom:16px;">
         <p style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em;margin:0 0 12px;">{{ localization.strings().settings.currency }}</p>
@@ -178,16 +188,6 @@ import { SplitComponent } from '../../components/split/split.component';
         }
         <p style="font-size:11px;color:var(--text-muted);margin:8px 0 0;">{{ localization.strings().settings.budgetsHint }}</p>
       </section>
-
-      <!-- Bank Import overlay -->
-      @if (showBankImport()) {
-        <app-bank-import (close)="showBankImport.set(false)" />
-      }
-
-      <!-- Split overlay -->
-      @if (showSplit()) {
-        <app-split (close)="showSplit.set(false)" />
-      }
 
       <!-- Data: export + import -->
       <section style="background:var(--surface);border-radius:16px;padding:20px;margin-bottom:16px;">
