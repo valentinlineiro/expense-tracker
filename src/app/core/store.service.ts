@@ -1,7 +1,8 @@
 import { Injectable, signal, computed } from '@angular/core';
+import { parseISO } from 'date-fns';
 import {
   Transaction, Category, Budget, RecurringInterval, Wallet,
-  addTransaction, updateTransaction, deleteTransaction,
+  addTransaction, updateTransaction, deleteTransaction, getTransactionById, assignSeriesIds,
   getAllCategories, addCategory, deleteCategory,
   getAllSettings, upsertSetting,
   getAllBudgets, upsertBudget, deleteBudget,
@@ -43,6 +44,7 @@ export class StoreService {
   // ── Init ──────────────────────────────────────────────────────────────────
 
   private recurringTimer?: ReturnType<typeof setTimeout>;
+  private recurringCheckPromise: Promise<void> | null = null;
 
   async init(): Promise<void> {
     const [txs, cats, settings, budgets, wallets] = await Promise.all([
@@ -66,22 +68,43 @@ export class StoreService {
   // ── Recurring auto-create ─────────────────────────────────────────────────
 
   private async checkRecurring(): Promise<void> {
+    if (this.recurringCheckPromise) return this.recurringCheckPromise;
+    this.recurringCheckPromise = this.runRecurringCheck().finally(() => {
+      this.recurringCheckPromise = null;
+    });
+    return this.recurringCheckPromise;
+  }
+
+  private async runRecurringCheck(): Promise<void> {
     const recurring = await getRecurringTransactions();
     if (!recurring.length) return;
 
+    const todayStr = today();
+    await this.migrateLegacySeries(recurring, todayStr);
+
     const templates = new Map<string, Transaction>();
     for (const tx of recurring) {
-      const key = `${tx.type}|${tx.categoryId}|${tx.amount}|${tx.recurring}`;
-      const existing = templates.get(key);
-      if (!existing || tx.date > existing.date) templates.set(key, tx);
+      const sid = tx.seriesId!;
+      const existing = templates.get(sid);
+      if (
+        !existing ||
+        tx.date > existing.date ||
+        (tx.date === existing.date && (tx.id ?? 0) > (existing.id ?? 0))
+      ) {
+        templates.set(sid, tx);
+      }
     }
 
-    const todayDate = new Date(today());
+    const skipBeforeMap =
+      (this.settings()['recurringSkipBefore'] as Record<string, string> | undefined) ?? {};
+    const todayDate = parseISO(todayStr);
+    let createdCount = 0;
+    let createdForToday = false;
 
     for (const template of templates.values()) {
-      const dueDates = this.getDueDates(template, todayDate);
+      const dueDates = this.getDueDates(template, todayDate, skipBeforeMap[template.seriesId!]);
       for (const date of dueDates) {
-        await this.addTransaction({
+        await addTransaction({
           amount: template.amount,
           type: template.type,
           categoryId: template.categoryId,
@@ -90,18 +113,100 @@ export class StoreService {
           recurring: template.recurring as RecurringInterval,
           recurringEndDate: template.recurringEndDate,
           walletId: template.walletId,
+          seriesId: template.seriesId,
         });
+        createdCount++;
+        if (date === todayStr) createdForToday = true;
       }
+    }
+
+    if (createdCount > 0) {
+      if (createdForToday) {
+        this.transactions.set(await getTransactionsByDate(todayStr));
+      }
+      await this.refreshNetBalance();
     }
   }
 
-  private getDueDates(template: Transaction, todayDate: Date): string[] {
+  /**
+   * Assigns seriesId to pre-fix recurring transactions that lack one.
+   * Series that previously collided under the old (type, category, amount, recurring)
+   * key get a skipBefore cutoff of todayStr so past missed dates are not backfilled.
+   */
+  private async migrateLegacySeries(recurring: Transaction[], todayStr: string): Promise<void> {
+    const legacy = recurring.filter(tx => !tx.seriesId);
+    if (!legacy.length) return;
+
+    const oldKeyOf = (tx: Transaction) =>
+      JSON.stringify([tx.type, tx.categoryId, tx.amount, tx.recurring]);
+    const newKeyOf = (tx: Transaction) =>
+      JSON.stringify([tx.type, tx.categoryId, tx.amount, tx.recurring, tx.note ?? '', tx.walletId ?? null]);
+
+    const newKeyGroups = new Map<string, { oldKey: string; txs: Transaction[] }>();
+    const newKeysPerOldKey = new Map<string, Set<string>>();
+
+    for (const tx of legacy) {
+      const oldKey = oldKeyOf(tx);
+      const newKey = newKeyOf(tx);
+      let group = newKeyGroups.get(newKey);
+      if (!group) {
+        group = { oldKey, txs: [] };
+        newKeyGroups.set(newKey, group);
+      }
+      group.txs.push(tx);
+
+      let set = newKeysPerOldKey.get(oldKey);
+      if (!set) {
+        set = new Set<string>();
+        newKeysPerOldKey.set(oldKey, set);
+      }
+      set.add(newKey);
+    }
+
+    const existingSkipBefore =
+      (this.settings()['recurringSkipBefore'] as Record<string, string> | undefined) ?? {};
+    const skipBeforeMap: Record<string, string> = { ...existingSkipBefore };
+    let skipBeforeChanged = false;
+    const updates: { id: number; seriesId: string }[] = [];
+
+    for (const { oldKey, txs } of newKeyGroups.values()) {
+      const seriesId = this.generateSeriesId();
+      const wasMerged = (newKeysPerOldKey.get(oldKey)?.size ?? 0) > 1;
+      if (wasMerged && !skipBeforeMap[seriesId]) {
+        skipBeforeMap[seriesId] = todayStr;
+        skipBeforeChanged = true;
+      }
+      for (const tx of txs) {
+        tx.seriesId = seriesId;
+        if (tx.id !== undefined) {
+          updates.push({ id: tx.id, seriesId });
+        }
+      }
+    }
+
+    await assignSeriesIds(updates);
+    if (skipBeforeChanged) {
+      await this.updateSetting('recurringSkipBefore', skipBeforeMap);
+    }
+  }
+
+  private generateSeriesId(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    return `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  private getDueDates(template: Transaction, todayDate: Date, skipBefore?: string): string[] {
     if (template.recurring === 'none') return [];
     const dates: string[] = [];
-    let cursor = this.addInterval(new Date(template.date), template.recurring);
+    let cursor = this.addInterval(parseISO(template.date), template.recurring);
     while (cursor <= todayDate) {
-      if (template.recurringEndDate && toDateStr(cursor) > template.recurringEndDate) break;
-      dates.push(toDateStr(cursor));
+      const dateStr = toDateStr(cursor);
+      if (template.recurringEndDate && dateStr > template.recurringEndDate) break;
+      if (!skipBefore || dateStr >= skipBefore) {
+        dates.push(dateStr);
+      }
       cursor = this.addInterval(cursor, template.recurring);
     }
     return dates;
@@ -143,19 +248,30 @@ export class StoreService {
   // ── Transactions ──────────────────────────────────────────────────────────
 
   async addTransaction(data: Omit<Transaction, 'id' | 'createdAt'>): Promise<void> {
+    const payload =
+      data.recurring !== 'none' && !data.seriesId
+        ? { ...data, seriesId: this.generateSeriesId() }
+        : data;
     const createdAt = new Date().toISOString();
-    const id = await addTransaction(data);
-    const tx: Transaction = { ...data, id, createdAt };
-    if (data.date === today()) {
+    const id = await addTransaction(payload);
+    const tx: Transaction = { ...payload, id, createdAt };
+    if (payload.date === today()) {
       this.transactions.update(ts => [tx, ...ts]);
     }
     await this.refreshNetBalance();
   }
 
   async updateTransaction(id: number, data: Partial<Omit<Transaction, 'id'>>): Promise<void> {
-    await updateTransaction(id, data);
+    let payload = data;
+    if (data.recurring && data.recurring !== 'none' && !data.seriesId) {
+      const existing = await getTransactionById(id);
+      if (existing && !existing.seriesId) {
+        payload = { ...data, seriesId: this.generateSeriesId() };
+      }
+    }
+    await updateTransaction(id, payload);
     this.transactions.update(ts =>
-      ts.map(t => (t.id === id ? { ...t, ...data } : t))
+      ts.map(t => (t.id === id ? { ...t, ...payload } : t))
         .filter(t => t.date === today())
     );
     await this.refreshNetBalance();

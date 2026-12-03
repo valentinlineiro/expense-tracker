@@ -13,6 +13,7 @@ export interface Transaction {
   recurring: RecurringInterval;
   recurringEndDate?: string; // 'YYYY-MM-DD' — stop auto-creating after this date
   walletId?: number;
+  seriesId?: string;
 }
 
 export interface Wallet {
@@ -163,6 +164,19 @@ export async function addTransaction(data: Omit<Transaction, 'id' | 'createdAt'>
 
 export async function updateTransaction(id: number, data: Partial<Omit<Transaction, 'id'>>): Promise<void> {
   await db.transactions.update(id, data);
+}
+
+export async function getTransactionById(id: number): Promise<Transaction | undefined> {
+  return db.transactions.get(id);
+}
+
+export async function assignSeriesIds(updates: { id: number; seriesId: string }[]): Promise<void> {
+  if (!updates.length) return;
+  await db.transaction('rw', db.transactions, async () => {
+    for (const { id, seriesId } of updates) {
+      await db.transactions.update(id, { seriesId });
+    }
+  });
 }
 
 export async function deleteTransaction(id: number): Promise<void> {
